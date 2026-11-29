@@ -1238,6 +1238,8 @@ body.pomodoro-fallback-active{overflow:hidden!important}
     </div>
     <section class="card profile-name-card">
       <div class="profile-name-controls">
+        <strong>Signed-in account</strong>
+        <span id="profileAccountIdentity" class="history-note" aria-live="polite"></span>
         <strong>Hunter name</strong>
         <span class="history-note">This name appears in your welcome message and friend profile.</span>
         <div class="profile-name-row"><input id="profileDisplayNameInput" type="text" maxlength="32" placeholder="Enter your hunter name" autocomplete="nickname"><button type="button" id="saveProfileNameBtn">Save name</button></div>
@@ -1572,7 +1574,7 @@ body.pomodoro-fallback-active{overflow:hidden!important}
         <div class="stat-card"><small>This month</small><strong id="friendsMonthTime">0 min</strong><span id="friendsMonthSessions">0 sessions</span></div>
       </div>
       <div id="friendsActivityList" class="accountability-friends-activity-list"><div class="accountability-placeholder">Friend study activity will appear here after they sync their sessions.</div></div>
-      <p class="history-note">Only completed sessions recorded after this feature is enabled, or sessions synced from a friend's device, will be visible. Friends must be connected.</p>
+      <p class="history-note">Totals include completed sessions saved to your accepted friends’ accounts.</p>
     </section>
       <article class="card accountability-card accountability-wide" id="guildChatCard">
         <span class="accountability-status" id="guildChatStatus">SIGN IN TO CHAT</span>
@@ -1695,6 +1697,9 @@ function setSignedInUI(user){
  document.getElementById('signOutBtn').hidden=!signed;
  const welcome=document.getElementById('welcomeLabel');
  const avatar=document.getElementById('profileAvatarBtn');
+ const identity=document.getElementById('profileAccountIdentity');
+ identity.textContent=signed?hunterDisplayName(user)+' · '+(user.email||'Account '+user.id):'';
+ if(!signed)document.getElementById('hunterProfilePage').hidden=true;
  if(welcome){welcome.hidden=!signed;welcome.textContent=signed?((user.created_at&&Date.now()-new Date(user.created_at).getTime()<120000)?'Welcome, ':'Welcome back, ')+hunterDisplayName(user):'';}
  if(avatar)avatar.hidden=!signed;
  renderProfilePicture();
@@ -1768,7 +1773,6 @@ async function loadAccountabilityFriends(){
   friends=(links||[]).map(x=>{const id=x.user_a===uid?x.user_b:x.user_a;return {user_id:id,display_name:names.get(id)||'Hunter',created_at:x.created_at};});
  }
  renderAcceptedFriends(friends);
- void loadFriendsStudyActivity();
  setFriendsFeedback('Your invite code is ready. Share it with a friend to connect.','ok');
 }
 async function sendFriendRequest(){
@@ -1897,7 +1901,6 @@ function initGuildChatUI(){
 function subscribeGuildChat(){
  if(!cloudClient||!cloudUser)return;
  if(guildChatChannel){cloudClient.removeChannel(guildChatChannel);guildChatChannel=null;}
-   if(pomodoroMirrorChannel){cloudClient.removeChannel(pomodoroMirrorChannel);pomodoroMirrorChannel=null;}pomodoroMirrorFriends=[];
  const uid=cloudUser.id;
  guildChatChannel=cloudClient.channel('guild-chat-'+uid)
   .on('postgres_changes',{event:'INSERT',schema:'public',table:'accountability_messages'},payload=>{
@@ -2002,7 +2005,13 @@ function studyStatusLabel(s){return ({waiting:'Waiting for friend',ready:'Ready'
 function studyCountdown(end,status){if(status!=='focus'&&status!=='break')return studyStatusLabel(status);const sec=Math.max(0,Math.ceil((new Date(end).getTime()-Date.now())/1000));return formatPomodoroTime(sec);}
 let pomodoroMirrorFriends=[];
 let pomodoroMirrorChannel=null;
-let pomodoroMirrorRefreshBusy=false;
+let liveRequest=0,liveReadError='',liveWriteError='';
+function clearLiveFriends(){
+ ++liveRequest;
+ pomodoroMirrorFriends=[];selectedLivePomodoroFriendId='all';liveReadError='';liveWriteError='';
+ if(pomodoroMirrorChannel){cloudClient.removeChannel(pomodoroMirrorChannel);pomodoroMirrorChannel=null;}
+ renderStudyLivePanel();
+}
 function pomodoroMirrorStatus(){
  if(pomodoroInterval)return pomodoroMode==='focus'?'focus':'break';
  if(pomodoroRemaining<=0)return 'finished';
@@ -2029,52 +2038,64 @@ function renderStudyLivePanel(){
  const subject=document.getElementById('pomodoroSubject')?.value||'';
  const friends=(pomodoroMirrorFriends||[]).filter(x=>x.user_id!==cloudUser?.id).map(friend=>{
   let status=friend.status||'idle';
-  const stale=Date.now()-new Date(friend.updated_at||0).getTime()>90000;
-  if(stale&&(status==='focus'||status==='break'||status==='paused'))status='offline';
+  const end=new Date(friend.phase_ends_at||0).getTime();
+  if((status==='focus'||status==='break')&&!(end>Date.now()))status='finished';
   const duration=Number(friend.duration_seconds)||1500;
   const remaining=(status==='focus'||status==='break')&&friend.phase_ends_at?Math.max(0,Math.ceil((new Date(friend.phase_ends_at).getTime()-Date.now())/1000)):Number(friend.remaining_seconds)||0;
   return {friend,status,duration,remaining};
  });
  if(select){
-  select.innerHTML='<option value="all">All friends</option>'+friends.map(x=>'<option value="'+studyEscape(x.friend.user_id)+'">'+studyEscape(x.friend.display_name||'Friend')+'</option>').join('');
+  const options='<option value="all">All friends</option>'+friends.map(x=>'<option value="'+studyEscape(x.friend.user_id)+'">'+studyEscape(x.friend.display_name||'Friend')+'</option>').join('');
+  if(select.dataset.options!==options){select.innerHTML=options;select.dataset.options=options;}
   if(friends.some(x=>x.friend.user_id===selectedLivePomodoroFriendId))select.value=selectedLivePomodoroFriendId;
   else {selectedLivePomodoroFriendId='all';select.value='all';}
   if(!select.dataset.bound){select.dataset.bound='1';select.addEventListener('change',()=>{selectedLivePomodoroFriendId=select.value;renderStudyLivePanel();});}
  }
  const shown=selectedLivePomodoroFriendId==='all'?friends:friends.filter(x=>x.friend.user_id===selectedLivePomodoroFriendId);
- const friendCards=shown.length?shown.map(({friend,status,duration,remaining})=>renderPomodoroMirrorCard(friend.display_name||'Friend',friend.subject||'',status,remaining,duration,false)).join(''):'<div class="accountability-empty">'+(friends.length?'Choose a friend to see their live Pomodoro.':'No friends connected yet. Add friends to see their live study sessions here.')+'</div>';
+ const friendCards=shown.length?shown.map(({friend,status,duration,remaining})=>!friend.status
+  ?'<article class="study-live-member"><h3>'+studyEscape(friend.display_name)+'</h3><small>No shared timer right now.</small></article>'
+  :renderPomodoroMirrorCard(friend.display_name||'Friend',friend.subject||'',status,remaining,duration,false)).join(''):'<div class="accountability-empty">'+(friends.length?'Choose a friend to see their live Pomodoro.':'No friends connected yet. Add friends to see their live study sessions here.')+'</div>';
+ if(liveReadError){host.textContent=liveReadError;return;}
  const studying=shown.filter(x=>x.status==='focus'||x.status==='break').length;
  host.innerHTML='<div class="study-live-grid">'+renderPomodoroMirrorCard('You',subject,myStatus,myRemaining,myDuration,true)+friendCards+'</div><p class="history-note">'+(studying?studying+' selected friend'+(studying===1?' is':'s are')+' currently studying or on a break. ':'')+'Live status for accepted friends appears here automatically when they use Pomodoro. Quick Invite is optional.</p>';
+ if(liveWriteError){const warning=document.createElement('p');warning.textContent=liveWriteError;host.prepend(warning);}
 }
 async function publishPomodoroMirror(){
- if(!cloudClient||!cloudUser||!cloudReady)return;
- const subject=document.getElementById('pomodoroSubject')?.value||'';
+ if(!cloudClient||!cloudUser||!cloudReady||data.accountabilityPrefs?.shareStatus===false)return;
+ const uid=cloudUser.id,subject=document.getElementById('pomodoroSubject')?.value||'';
  const status=pomodoroMirrorStatus(),remaining=pomodoroMirrorRemaining(),duration=pomodoroDurations[pomodoroMode]||pomodoroDurations.focus;
  const active=status==='focus'||status==='break';
- const payload={user_id:cloudUser.id,subject,mode:pomodoroMode,status,remaining_seconds:remaining,duration_seconds:duration,phase_started_at:active?new Date(Date.now()-(duration-remaining)*1000).toISOString():null,phase_ends_at:active?new Date(Date.now()+remaining*1000).toISOString():null,updated_at:new Date().toISOString()};
+ const payload={user_id:cloudUser.id,subject,mode:pomodoroMode,status,remaining_seconds:remaining,duration_seconds:duration,phase_started_at:active?new Date(Date.now()-(duration-remaining)*1000).toISOString():null,phase_ends_at:active?new Date(pomodoroEndAt).toISOString():null,updated_at:new Date().toISOString()};
  const {error}=await cloudClient.from('pomodoro_live_presence').upsert(payload,{onConflict:'user_id'});
- if(error)console.warn('Pomodoro live mirror sync failed:',error.message);
+ if(cloudUser?.id!==uid)return;
+ liveWriteError=error?'Your timer could not sync: '+error.message:'';
  renderStudyLivePanel();
 }
 async function refreshPomodoroMirrorFriends(){
- if(!cloudClient||!cloudUser||!cloudReady||pomodoroMirrorRefreshBusy)return;
- pomodoroMirrorRefreshBusy=true;
+ if(!cloudClient||!cloudUser||!cloudReady)return;
+ const uid=cloudUser.id,request=++liveRequest;
+ const current=()=>cloudUser?.id===uid&&request===liveRequest;
  try{
-  const uid=cloudUser.id;
   const {data:links,error:linkError}=await cloudClient.from('friendships').select('user_a,user_b').or('user_a.eq.'+uid+',user_b.eq.'+uid);
+  if(!current())return;
   if(linkError)throw linkError;
+  liveReadError='';
   const ids=(links||[]).map(x=>x.user_a===uid?x.user_b:x.user_a);
   if(!ids.length){pomodoroMirrorFriends=[];renderStudyLivePanel();return;}
   const [{data:presence,error:pError},{data:profiles,error:profileError}]=await Promise.all([
    cloudClient.from('pomodoro_live_presence').select('user_id,subject,mode,status,remaining_seconds,duration_seconds,phase_started_at,phase_ends_at,updated_at').in('user_id',ids),
    cloudClient.from('hunter_profiles').select('user_id,display_name').in('user_id',ids)
   ]);
+  if(!current())return;
   if(pError)throw pError;if(profileError)throw profileError;
   const names=new Map((profiles||[]).map(x=>[x.user_id,x.display_name||'Friend']));
-  pomodoroMirrorFriends=(presence||[]).map(x=>({...x,display_name:names.get(x.user_id)||'Friend'}));
+  const timers=new Map((presence||[]).map(p=>[p.user_id,p]));
+  pomodoroMirrorFriends=ids.map(id=>({...timers.get(id),user_id:id,display_name:names.get(id)||'Friend'}));
   renderStudyLivePanel();
- }catch(e){console.warn('Could not refresh friend Pomodoro presence:',e.message);}
- finally{pomodoroMirrorRefreshBusy=false;}
+ }catch(e){
+  if(!current())return;
+  pomodoroMirrorFriends=[];liveReadError='Could not load live timers. '+(e.message||String(e));renderStudyLivePanel();
+ }
 }
 function subscribePomodoroMirror(){
  if(!cloudClient||!cloudUser)return;
@@ -2084,12 +2105,15 @@ function subscribePomodoroMirror(){
   .on('postgres_changes',{event:'*',schema:'public',table:'pomodoro_live_presence'},()=>{if(cloudUser?.id===uid&&cloudReady)refreshPomodoroMirrorFriends();})
   .subscribe();
  refreshPomodoroMirrorFriends();
- publishPomodoroMirror();
 }
 setInterval(()=>{
- if(!document.getElementById('studyTogetherLiveContent'))return;
+ if(document.hidden||document.getElementById('accountabilityPage').hidden)return;
  renderStudyLivePanel();
 },1000);
+// A privacy change can hide the row from Realtime, so also reconcile visible timers.
+setInterval(()=>{
+ if(!document.hidden&&!document.getElementById('accountabilityPage').hidden)void refreshPomodoroMirrorFriends();
+},15000);
 function updateStudyLiveClocks(){
  document.querySelectorAll('[data-study-clock]').forEach(el=>{
   const m=studyCurrentMembers.find(x=>x.user_id===el.dataset.studyClock);if(!m)return;
@@ -2126,7 +2150,6 @@ async function recordStudyTogetherFocus(sessionId,mine,endedAt){
  if(!logged||!logged.length)return;
  const item={id,subject:mine.subject,completedAt:new Date(endedAt).toISOString(),minutes:Math.round(seconds/60*10)/10,seconds,source:'study-together'};
  data.studySessions.push(item);
- void publishFriendStudySession(item);
  const linkedHabit=syncPomodoroToStudyHabit(mine.subject,seconds,item.completedAt,item.id);
  save();renderPomodoroHistory();renderPomodoroStats();
  studyFeedback('Saved '+formatStudyDuration(seconds)+' for '+mine.subject+(linkedHabit?' · '+linkedHabit+' habit updated.':'. Add a measurable Study habit in minutes or hours to sync habit progress.'),'ok');
@@ -2184,72 +2207,82 @@ function initAccountabilityUI(){
 
 
 
-// Friends' historical study activity is shared through a dedicated, friend-readable table.
-function studySessionToSharedRow(session){
- const ended=new Date(session.completedAt||Date.now());
- const seconds=Math.max(0,Number(session.seconds)||Number(session.minutes||0)*60);
- return {user_id:cloudUser.id,session_key:String(session.id||('legacy:'+ended.toISOString()+':'+(session.subject||'study'))),subject:String(session.subject||'Other').slice(0,80),started_at:new Date(ended.getTime()-seconds*1000).toISOString(),ended_at:ended.toISOString(),duration_seconds:seconds,source:session.source==='study-together'?'study-together':'pomodoro'};
-}
-async function publishFriendStudySession(session){
- if(!cloudClient||!cloudUser||!cloudReady||!session)return;
- const row=studySessionToSharedRow(session);
- if(row.duration_seconds<1)return;
- const {error}=await cloudClient.from('friend_study_activity').upsert(row,{onConflict:'user_id,session_key',ignoreDuplicates:true});
- if(error)console.warn('Could not share friend study activity:',error.message);
-}
-async function backfillFriendStudyActivity(){
- if(!cloudClient||!cloudUser||!cloudReady)return;
- const sessions=Array.isArray(data.studySessions)?data.studySessions:[];
- for(const session of sessions)await publishFriendStudySession(session);
-}
 function localPeriodStarts(){
  const now=new Date(),today=new Date(now);today.setHours(0,0,0,0);
  const week=new Date(today);week.setDate(week.getDate()-((week.getDay()+6)%7));
  const month=new Date(now.getFullYear(),now.getMonth(),1);
  return {now,today,week,month};
 }
-let friendsStudyActivityRows=[],friendsActivityOptions=[];
+let friendsStudyActivityRows=[],friendsActivityOptions=[],activityRequest=0;
+function clearFriendActivity(message){
+ ++activityRequest;
+ friendsStudyActivityRows=[];friendsActivityOptions=[];
+ renderFriendsStudyActivityRows();
+ document.getElementById('friendsActivityList').textContent=message;
+ for(const period of ['Today','Week','Month']){
+  document.getElementById('friends'+period+'Time').textContent='—';
+  document.getElementById('friends'+period+'Sessions').textContent='';
+ }
+}
 function renderFriendsStudyActivityRows(){
  const host=document.getElementById('friendsActivityList');if(!host)return;
  const select=document.getElementById('friendsActivityFriendSelect'),all=friendsStudyActivityRows;
  if(select){
-  const current=select.value||'all',names=new Map(friendsActivityOptions);
-  all.forEach(x=>{if(!names.has(x.user_id))names.set(x.user_id,x.display_name);});
-  const options=[...names.entries()];
+  const current=select.value||'all',options=friendsActivityOptions;
   select.innerHTML='<option value="all">All friends</option>'+options.map(([id,name])=>'<option value="'+escapeHtml(id)+'">'+escapeHtml(name)+'</option>').join('');
   select.value=options.some(([id])=>id===current)?current:'all';
   if(!select.dataset.bound){select.dataset.bound='1';select.addEventListener('change',renderFriendsStudyActivityRows);}
  }
  const chosen=select?.value||'all',rows=chosen==='all'?all:all.filter(x=>x.user_id===chosen);
  updateFriendsActivityTotals(rows);
- const groups=new Map();rows.forEach(x=>{if(!groups.has(x.user_id))groups.set(x.user_id,{name:x.display_name,rows:[]});groups.get(x.user_id).rows.push(x);});
+ const groups=new Map(friendsActivityOptions.filter(([id])=>chosen==='all'||id===chosen)
+  .map(([id,name])=>[id,{name,rows:[]}]));
+ rows.forEach(row=>groups.get(row.user_id)?.rows.push(row));
  host.innerHTML=groups.size?[...groups.entries()].map(([id,g])=>{
   const mins=g.rows.reduce((a,x)=>a+(Number(x.duration_seconds)||0),0)/60,bounds=localPeriodStarts();
   const periodSummary=(from)=>{const matched=g.rows.filter(x=>new Date(x.ended_at)>=from),seconds=matched.reduce((a,x)=>a+(Number(x.duration_seconds)||0),0);return `${formatStudyDuration(seconds)} · ${matched.length} sessions`;};
-  return `<article class="friend-activity-card"><div class="section-head"><div><h3>${escapeHtml(g.name)}</h3><small>${g.rows.length} recorded sessions · ${Math.round(mins)} min in the last 30 days</small></div><span class="tag">FRIEND</span></div><div class="friend-period-summary"><div><small>Today</small><strong>${periodSummary(bounds.today)}</strong></div><div><small>This week</small><strong>${periodSummary(bounds.week)}</strong></div><div><small>This month</small><strong>${periodSummary(bounds.month)}</strong></div></div><div class="friend-activity-session-list">${g.rows.slice(0,8).map(x=>`<div class="friend-activity-session"><span><strong>${escapeHtml(x.subject||'Other')}</strong><small>${new Date(x.ended_at).toLocaleString()} · ${escapeHtml(x.source||'study')}</small></span><b>${formatStudyDuration(Number(x.duration_seconds)||0)}</b></div>`).join('')}${g.rows.length>8?`<small class="history-note">Showing 8 of ${g.rows.length} sessions</small>`:''}</div></article>`;
- }).join(''):(all.length?'<div class="accountability-placeholder">No study sessions recorded for this friend in the last 30 days.</div>':'<div class="accountability-placeholder">No shared study sessions found for your friends in the last 30 days yet.</div>');
+  return `<article class="friend-activity-card"><div class="section-head"><div><h3>${escapeHtml(g.name)}</h3><small>${g.rows.length} recorded sessions · ${Math.round(mins)} min since ${new Date(Math.min(bounds.week,bounds.month)).toLocaleDateString()}</small></div><span class="tag">FRIEND</span></div><div class="friend-period-summary"><div><small>Today</small><strong>${periodSummary(bounds.today)}</strong></div><div><small>This week</small><strong>${periodSummary(bounds.week)}</strong></div><div><small>This month</small><strong>${periodSummary(bounds.month)}</strong></div></div><div class="friend-activity-session-list">${g.rows.length?'':'<small>No synced sessions in this period.</small>'}${g.rows.slice(0,8).map(x=>`<div class="friend-activity-session"><span><strong>${escapeHtml(x.subject||'Other')}</strong><small>${new Date(x.ended_at).toLocaleString()} · ${escapeHtml(x.session_key.startsWith('manual:')?'manual':x.session_key.startsWith('habit-completion:')?'habit completion':x.source||'study')}</small></span><b>${formatStudyDuration(Number(x.duration_seconds)||0)}</b></div>`).join('')}${g.rows.length>8?`<small class="history-note">Showing 8 of ${g.rows.length} sessions</small>`:''}</div></article>`;
+ }).join(''):'<div class="accountability-placeholder">No accepted friends yet. Use Friends &amp; invitations to connect.</div>';
 }
 async function loadFriendsStudyActivity(){
  if(!cloudClient||!cloudUser||!cloudReady)return;
- const host=document.getElementById('friendsActivityList');if(!host)return;
- host.innerHTML='<div class="accountability-placeholder">Loading friends’ study activity…</div>';
+ const host=document.getElementById('friendsActivityList'),uid=cloudUser.id;
+ const request=++activityRequest, current=()=>request===activityRequest&&cloudUser?.id===uid;
+ host.textContent='Loading friends’ study activity…';
  try{
-  const uid=cloudUser.id;
-  const {data:links,error:linkError}=await cloudClient.from('friendships').select('user_a,user_b').or('user_a.eq.'+uid+',user_b.eq.'+uid);
-  if(linkError)throw linkError;
-  const ids=(links||[]).map(x=>x.user_a===uid?x.user_b:x.user_a);
-  if(!ids.length){friendsStudyActivityRows=[];friendsActivityOptions=[];renderFriendsStudyActivityRows();return;}
-  const since=new Date();since.setDate(1);since.setMonth(since.getMonth()-1);since.setHours(0,0,0,0);
-  const [{data:rows,error:rowsError},{data:profiles,error:profileError}]=await Promise.all([
-   cloudClient.from('friend_study_activity').select('user_id,session_key,subject,started_at,ended_at,duration_seconds,source').in('user_id',ids).gte('ended_at',since.toISOString()).order('ended_at',{ascending:false}).limit(2000),
-   cloudClient.from('hunter_profiles').select('user_id,display_name').in('user_id',ids)
-  ]);
-  if(rowsError)throw rowsError;if(profileError)throw profileError;
-  const names=new Map((profiles||[]).map(x=>[x.user_id,x.display_name||'Friend']));
-  friendsActivityOptions=[...names.entries()];
-  friendsStudyActivityRows=(rows||[]).map(x=>({...x,display_name:names.get(x.user_id)||'Friend'}));
+  const {data:links,error}=await cloudClient.from('friendships').select('user_a,user_b').or('user_a.eq.'+uid+',user_b.eq.'+uid);
+  if(!current())return;
+  if(error)throw error;
+  const ids=links.map(link=>link.user_a===uid?link.user_b:link.user_a);
+  let profiles=[],rows=[];
+  if(ids.length){
+   const profileResult=await cloudClient.from('hunter_profiles').select('user_id,display_name').in('user_id',ids);
+   if(!current())return;
+   if(profileResult.error)throw profileResult.error;
+   profiles=profileResult.data;
+   const {week,month}=localPeriodStarts();
+   const from=new Date(Math.min(week,month)).toISOString();
+   const until=new Date().toISOString();
+   let total;
+   do{
+    const page=await cloudClient.from('friend_study_activity')
+     .select('user_id,session_key,subject,ended_at,duration_seconds,source',rows.length?{}:{count:'exact'})
+     .in('user_id',ids).gte('ended_at',from).lte('ended_at',until)
+     .order('ended_at',{ascending:false}).order('user_id').order('session_key').range(rows.length,rows.length+499);
+    if(!current())return;
+    if(page.error)throw page.error;
+    if(!rows.length)total=page.count;
+    rows.push(...page.data);
+    if(!page.data.length)break;
+   }while(rows.length<total);
+  }
+  const names=new Map(profiles.map(p=>[p.user_id,p.display_name]));
+  friendsActivityOptions=ids.map(id=>[id,names.get(id)||'Friend']);
+  friendsStudyActivityRows=rows;
   renderFriendsStudyActivityRows();
- }catch(error){host.innerHTML='<div class="accountability-placeholder">Could not load friend study activity: '+escapeHtml(error.message||String(error))+'</div>';}
+ }catch(error){
+  if(current())clearFriendActivity('Could not load friend study time. '+(error.message||String(error))+' · Use Refresh to retry.');
+ }
 }
 function updateFriendsActivityTotals(rows){
  const {today,week,month}=localPeriodStarts();
@@ -2325,20 +2358,28 @@ async function markAccountabilityNudgeRead(id){
  if(error){accountabilityFeedback('Could not mark reminder read: '+error.message,'error');return;}await loadAccountabilityNudges();
 }
 async function saveAccountabilityPrefs(){
- const goal=Number(document.getElementById('accDailyGoal')?.value),share=!!document.getElementById('accShareStatus')?.checked;
- if(!Number.isInteger(goal)||goal<15||goal>1440){document.getElementById('accPrefsFeedback').textContent='Enter a goal between 15 and 1440 minutes.';return;}
- data.accountabilityPrefs={dailyGoal:goal,shareStatus:share};
- syncDailyStudyHabitGoal();save();render();
- const el=document.getElementById('accPrefsFeedback');if(el)el.textContent='Preferences saved on this device.';
- renderAccountabilityOverview();
+ const feedback=document.getElementById('pomoAccPrefsFeedback');
+ const goal=Number(document.getElementById('pomoAccDailyGoal').value)*60;
+ if(!Number.isInteger(goal)||goal<15||goal>1440){feedback.textContent='Enter a goal between 0.25 and 24 hours.';return;}
+ const share=document.getElementById('pomoAccShareStatus').checked;
+ const uid=cloudUser?.id;
+ data.accountabilityPrefs={...data.accountabilityPrefs,dailyGoal:goal,shareStatus:share};
+ syncDailyStudyHabitGoal();save();render();renderAccountabilityOverview();
+ try{
+  const result=await flushPlayerSave();
+  if(cloudUser?.id!==uid)return;
+  if(result.synced&&share)await publishPomodoroMirror();
+  if(cloudUser?.id===uid)feedback.textContent=result.synced?'Preferences synced.':'Preferences saved on this device.';
+ }catch(error){if(cloudUser?.id===uid)feedback.textContent='Could not sync preferences: '+error.message;}
+
 }
+document.getElementById('pomoSaveAccPrefsBtn').addEventListener('click',saveAccountabilityPrefs);
 function populateNudgeFriends(){
  const source=document.getElementById('chatFriendSelect'),target=document.getElementById('nudgeFriendSelect');if(!source||!target)return;
  const old=target.value;target.innerHTML='<option value="">Select a friend</option>'+Array.from(source.options).filter(o=>o.value).map(o=>`<option value="${o.value}">${escapeHtml(o.textContent)}</option>`).join('');
  if(old)target.value=old;
  const nudge=document.getElementById('sendNudgeBtn');if(nudge&&!nudge.dataset.bound){nudge.dataset.bound='1';nudge.addEventListener('click',sendAccountabilityNudge);}
- const prefs=document.getElementById('saveAccPrefsBtn');if(prefs&&!prefs.dataset.bound){prefs.dataset.bound='1';prefs.addEventListener('click',saveAccountabilityPrefs);}
- const pomoPrefs=document.getElementById('pomoSaveAccPrefsBtn');if(pomoPrefs&&!pomoPrefs.dataset.bound){pomoPrefs.dataset.bound='1';pomoPrefs.addEventListener('click',()=>{const goal=document.getElementById('pomoAccDailyGoal'),share=document.getElementById('pomoAccShareStatus'),mainGoal=document.getElementById('accDailyGoal'),mainShare=document.getElementById('accShareStatus');if(mainGoal&&goal)mainGoal.value=String(Math.round(Number(goal.value)*60));if(mainShare&&share)mainShare.checked=share.checked;saveAccountabilityPrefs();const feedback=document.getElementById('pomoAccPrefsFeedback');if(feedback)feedback.textContent=document.getElementById('accPrefsFeedback')?.textContent||'Preferences saved.';});}
+
 
  const nudgeList=document.getElementById('accountabilityNudgesList');if(nudgeList&&!nudgeList.dataset.bound){nudgeList.dataset.bound='1';nudgeList.dataset.bound='1';nudgeList.addEventListener('click',e=>{const b=e.target.closest('[data-nudge-read]');if(b)markAccountabilityNudgeRead(b.dataset.nudgeRead);});}
  const activityRefresh=document.getElementById('refreshFriendsActivityBtn');if(activityRefresh&&!activityRefresh.dataset.bound){activityRefresh.dataset.bound='1';activityRefresh.addEventListener('click',loadFriendsStudyActivity);}
@@ -2360,7 +2401,13 @@ async function syncFromCloud(user){
  const syncToken=++authSyncToken;
  clearTimeout(cloudWriteTimer);
  cloudReady=false;
- if(cloudChannel){await cloudClient.removeChannel(cloudChannel);cloudChannel=null;}
+ if(cloudUser?.id!==user.id){
+  if(cloudUser)setPomodoroMode('focus');
+  clearLiveFriends();
+  data=createFreshPlayerData();ensureProgress();
+  clearFriendActivity('Loading your friend network…');
+ }
+ if(cloudChannel){cloudClient.removeChannel(cloudChannel);cloudChannel=null;}
  cloudUser=user;
  setSignedInUI(user);
  setAuthStatus('Signed in as '+user.email+' · loading cloud save…');
@@ -2392,22 +2439,26 @@ async function syncFromCloud(user){
  }
  if(syncToken!==authSyncToken||!cloudUser||cloudUser.id!==user.id)return;
  cloudReady=true;
+ setSignedInUI(cloudUser);
+ void loadFriendsStudyActivity();
+ subscribePomodoroMirror();
  renderPomodoroSubjects();
  setPomodoroSubjectLock(false);
  renderPomodoroHistory();
  initAccountabilityUI();
  await loadAccountabilityFriends();
- populateNudgeFriends();renderAccountabilityOverview();await loadAccountabilityNudges();await backfillFriendStudyActivity();await loadFriendsStudyActivity();
+ populateNudgeFriends();renderAccountabilityOverview();await loadAccountabilityNudges();
+ if(syncToken!==authSyncToken)return;
  initGuildChatUI();
  subscribeGuildChat();
  initAccountabilityUI();
  subscribeStudyTogether();
- subscribePomodoroMirror();
  await loadStudyTogether();
+ if(syncToken!==authSyncToken)return;
  if(accountabilityChannel){await cloudClient.removeChannel(accountabilityChannel);accountabilityChannel=null;}
  accountabilityChannel=cloudClient.channel('accountability-'+user.id)
-  .on('postgres_changes',{event:'*',schema:'public',table:'friend_requests',filter:'addressee_id=eq.'+user.id},()=>{if(cloudUser&&cloudUser.id===user.id&&cloudReady)loadAccountabilityFriends();})
-  .on('postgres_changes',{event:'*',schema:'public',table:'friend_requests',filter:'requester_id=eq.'+user.id},()=>{if(cloudUser&&cloudUser.id===user.id&&cloudReady)loadAccountabilityFriends();})
+  .on('postgres_changes',{event:'*',schema:'public',table:'friend_requests',filter:'addressee_id=eq.'+user.id},()=>{if(cloudUser?.id===user.id&&cloudReady){loadAccountabilityFriends();loadFriendsStudyActivity();}})
+  .on('postgres_changes',{event:'*',schema:'public',table:'friend_requests',filter:'requester_id=eq.'+user.id},()=>{if(cloudUser?.id===user.id&&cloudReady){loadAccountabilityFriends();loadFriendsStudyActivity();}})
   .subscribe();
  render();
  cloudChannel=cloudClient.channel('player-save-'+user.id)
@@ -2420,39 +2471,50 @@ async function syncFromCloud(user){
   }).subscribe();
 }
 window.addEventListener('focus',refreshFromCloud);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshFromCloud();});
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)return;
+ void refreshFromCloud();
+ if(!document.getElementById('accountabilityPage').hidden){
+  void refreshPomodoroMirrorFriends();void loadFriendsStudyActivity();
+ }
+});
 async function initCloud(){
  if(!window.supabase||!window.SUPABASE_URL||!window.SUPABASE_PUBLISHABLE_KEY||
     window.SUPABASE_URL.includes('YOUR_PROJECT')||window.SUPABASE_PUBLISHABLE_KEY.includes('YOUR_PUBLISHABLE')){
   setAuthStatus('Setup required: add your Supabase URL and publishable key in config.js.','error');return;
  }
  cloudClient=window.supabase.createClient(window.SUPABASE_URL,window.SUPABASE_PUBLISHABLE_KEY);
+ let loginTimer;
  cloudClient.auth.onAuthStateChange((event,session)=>{
-  if(event==='SIGNED_IN'&&session) setTimeout(()=>safelySyncFromCloud(session.user),0);
+  if(session&&(event==='INITIAL_SESSION'||event==='SIGNED_IN')){
+   clearTimeout(loginTimer);
+   if(cloudUser?.id===session.user.id&&cloudReady){
+    cloudUser=session.user;setSignedInUI(cloudUser);
+   }else{
+    loginTimer=setTimeout(()=>safelySyncFromCloud(session.user),0);
+   }
+  }
+  if(event==='INITIAL_SESSION'&&!session)setAuthStatus('Sign in to load your saved profile.');
+  if(event==='USER_UPDATED'&&session&&session.user.id===cloudUser?.id){
+   cloudUser=session.user;setSignedInUI(cloudUser);
+  }
   if(event==='SIGNED_OUT'){
+   clearTimeout(loginTimer);clearFriendActivity('Sign in to see friends’ study time.');
    ++authSyncToken;clearTimeout(cloudWriteTimer);cloudReady=false;cloudUser=null;
    if(cloudChannel){cloudClient.removeChannel(cloudChannel);cloudChannel=null;}
    if(accountabilityChannel){cloudClient.removeChannel(accountabilityChannel);accountabilityChannel=null;}
    if(guildChatChannel){cloudClient.removeChannel(guildChatChannel);guildChatChannel=null;}
    if(studyRealtimeChannel){cloudClient.removeChannel(studyRealtimeChannel);studyRealtimeChannel=null;}
    if(studyTickHandle){clearInterval(studyTickHandle);studyTickHandle=null;}
+   clearLiveFriends();setPomodoroMode('focus');
    studyCurrentInvite=null;
    // Never leave the previous account's profile visible after logout.
    data=createFreshPlayerData();ensureProgress();render();
    renderPomodoroSubjects();renderPomodoroHistory();
-   setSignedInUI(null);setAuthStatus('Logged out · sign in to load your own cloud profile.');
+   setSignedInUI(null);activateShadowPage('dashboardPage');setAuthStatus('Logged out · sign in to load your own cloud profile.');
   }
  });
- const {data:sessionData,error:sessionError}=await cloudClient.auth.getSession();
- if(sessionError){setAuthStatus('Could not check login session: '+sessionError.message,'error');return;}
- if(sessionData.session) await safelySyncFromCloud(sessionData.session.user);
- else {
-  // Browser localStorage is shared by accounts on this browser. Do not load it
-  // while signed out; show a clean anonymous preview instead.
-  data=createFreshPlayerData();ensureProgress();render();
-  renderPomodoroSubjects();renderPomodoroHistory();
-  setAuthStatus('Not logged in · sign in to load your own cloud profile.');
- }
+
 }
 function withCloudTimeout(promise,milliseconds,label){
  let timer;
@@ -2462,10 +2524,12 @@ function withCloudTimeout(promise,milliseconds,label){
  ]).finally(()=>clearTimeout(timer));
 }
 function safelySyncFromCloud(user){
- return withCloudTimeout(syncFromCloud(user),25000,'Cloud profile loading').catch(error=>{
+ const loading=syncFromCloud(user),token=authSyncToken;
+ return withCloudTimeout(loading,25000,'Cloud profile loading').catch(error=>{
+  if(token!==authSyncToken||cloudUser?.id!==user.id)return;
   console.error('Shadow Hunter cloud sync failed:',error);
-  cloudReady=false;
-  if(user)setSignedInUI(user);
+  if(cloudReady)return;
+  setSignedInUI(cloudUser);
   setAuthStatus('Login succeeded, but cloud data could not finish loading: '+(error?.message||String(error)),'error');
   try{render();renderPomodoroSubjects();renderPomodoroHistory();}catch(renderError){console.error('Fallback render failed:',renderError);}
  });
@@ -2492,14 +2556,13 @@ document.getElementById('signUpBtn').addEventListener('click',async()=>{
  try{
   const {data:result,error}=await withCloudTimeout(cloudClient.auth.signUp({email,password}),20000,'Account creation');
   if(error)setAuthStatus(error.message,'error');
-  else if(result.session) await safelySyncFromCloud(result.user);
-  else setAuthStatus('Account created. Check your email to confirm, then return here and log in.','ok');
+  else if(!result.session)setAuthStatus('Account created. Check your email to confirm, then return here and log in.','ok');
  }catch(error){setAuthStatus(error?.message||'Account creation failed. Check your connection and try again.','error');}
  finally{button.disabled=false;}
 });
 document.getElementById('profileAvatarBtn').addEventListener('click',()=>{
- const tab=document.querySelector('.page-tab[data-page="dashboardPage"]');
- document.getElementById('dashboardPage').hidden=true;
+ if(!cloudUser)return;
+ shadowSwipePages.forEach(id=>{document.getElementById(id).hidden=true;});
  document.getElementById('hunterProfilePage').hidden=false;
  document.querySelectorAll('.page-tab').forEach(x=>x.classList.remove('active'));
 });
@@ -3278,7 +3341,6 @@ function tickPomodoro(){
    data.studySessions=Array.isArray(data.studySessions)?data.studySessions:[];
    const session={id:newId(),subject,completedAt:new Date().toISOString(),minutes:25,seconds:1500};
    data.studySessions.push(session);
-   void publishFriendStudySession(session);
    const linkedHabit=syncPomodoroToStudyHabit(subject,1500,session.completedAt,session.id);
    syncDailyStudyHabitGoal();
    save();render();renderPomodoroHistory();
@@ -3340,7 +3402,6 @@ document.getElementById('pomodoroFinishEarly').addEventListener('click',()=>{
  data.studySessions=Array.isArray(data.studySessions)?data.studySessions:[];
  const session={id:newId(),subject,completedAt:new Date().toISOString(),minutes:Math.round(elapsedSeconds/60*10)/10,seconds:elapsedSeconds,finishedEarly:true};
  data.studySessions.push(session);
- void publishFriendStudySession(session);
  const linkedHabit=syncPomodoroToStudyHabit(subject,elapsedSeconds,session.completedAt,session.id);
  syncDailyStudyHabitGoal();
  save();render();renderPomodoroHistory();
@@ -3358,7 +3419,7 @@ function populateManualStudySubjects(){
  select.innerHTML='<option value="">Choose a subject</option>'+subjects.map(s=>'<option value="'+escapeHtml(s)+'">'+escapeHtml(s)+'</option>').join('');
  if(subjects.includes(current))select.value=current;
 }
-async function flushManualStudyCloud(){
+async function flushPlayerSave(){
  if(!cloudClient||!cloudUser||!cloudReady)return {synced:false,reason:'You are offline or not signed in; the session is saved on this device.'};
  clearTimeout(cloudWriteTimer);
  const targetUserId=cloudUser.id;
@@ -3423,8 +3484,7 @@ function bindManualStudyEntry(){
    // Ensure the complete player_data snapshot and friend activity are sent immediately.
    let cloudMessage='Saved on this device.';
    try{
-    const cloudResult=await flushManualStudyCloud();
-    await publishFriendStudySession(session);
+    const cloudResult=await flushPlayerSave();
     cloudMessage=cloudResult.synced?'Synced to your account and friend activity.':cloudResult.reason;
    }catch(cloudError){
     console.error('Manual study cloud sync failed:',cloudError);
@@ -3619,6 +3679,7 @@ function activateShadowPage(page,direction=1){
  document.getElementById('hunterProfilePage').hidden=true;
  document.querySelectorAll('.page-tab').forEach(x=>x.classList.toggle('active',x.dataset.page===page));
  shadowCurrentPage=page;
+ if(page==='accountabilityPage'){void loadFriendsStudyActivity();void refreshPomodoroMirrorFriends();}
  if(page==='statisticsPage')renderStatistics();
  if(page==='pomodoroPage')renderPomodoroStats();
 }
